@@ -1,7 +1,9 @@
+import copy
 import json
+import re
 from abc import ABC, abstractmethod
-from datetime import datetime, timedelta
-from typing import Dict, List, Tuple, Union
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, List, Optional, Tuple
 
 from singer import (
     Transformer,
@@ -15,9 +17,60 @@ from singer import (
 from singer.logger import get_logger
 from singer.metadata import get_standard_metadata
 
+from tap_google_search_console.client import site_list
+from tap_google_search_console.exceptions import GoogleError
 from tap_google_search_console.helpers import encode_and_format_url, transform_json
 
 LOGGER = get_logger()
+
+# Every search type the Search Analytics API reports on.
+SEARCH_TYPES = ("web", "image", "video", "news", "discover", "googleNews")
+# Search Console's numbers arrive 2-3 days late and are restated: re-pull this many days.
+DEFAULT_LOOKBACK_DAYS = 5
+# (site, search type, data state, start, end) -> the days with impressions; shared by the
+# reports of one run.
+_DAYS_WITH_DATA: Dict[tuple, set] = {}
+_HTTP_STATUS = re.compile(r"HTTP-error-code: (\d{3})")
+_ERROR_REASONS = (
+    ("quotaExceeded", "quota"),
+    ("rateLimitExceeded", "quota"),
+    ("Rate limit", "quota"),
+    ("invalid_grant", "request_rejected"),
+    ("permission", "permission_denied"),
+)
+
+
+def _day(value) -> date:
+    """A date from YYYY-MM-DD or an ISO timestamp (bookmarks the original tap wrote)."""
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value).strip()[:10])
+
+
+def log_request_failure(exc: Exception, stream: str, site_url: str, body: Dict) -> None:
+    """One REQUEST FAILED {json} line for the request the tap gave up on: the HTTP status, the
+    stream, the property, the dates and rows asked for (never the token or the response)."""
+    text = str(exc)
+    found = _HTTP_STATUS.search(text)
+    detail = {
+        "tap": "tap-google-search-console",
+        "stream": stream,
+        "account_id": site_url[:64],
+        "start_date": body.get("startDate"),
+        "end_date": body.get("endDate"),
+        "offset": body.get("startRow"),
+        "limit": body.get("rowLimit"),
+        "error": type(exc).__name__,
+    }
+    if found:
+        detail["status"] = int(found.group(1))
+    for marker, cause in _ERROR_REASONS:
+        if marker.lower() in text.lower():
+            detail["cause"] = cause
+            break
+    if "cause" not in detail and detail.get("status") == 403:
+        detail["cause"] = "permission_denied"
+    LOGGER.error("REQUEST FAILED %s", json.dumps({k: v for k, v in detail.items() if v is not None}))
 
 
 class BaseStream(ABC):
@@ -78,22 +131,34 @@ class BaseStream(ABC):
         }
                                          )
 
-    def get_site_url(self):
-        return self.config.get("site_urls", "").replace(" ", "").split(",")
+    def get_site_url(self) -> List[str]:
+        return site_list(self.config.get("site_urls"))
 
 
 class IncrementalTableStream(BaseStream, ABC):
-    """Base Class for Incremental Stream."""
+    """A Search Analytics report: one query per property x search type x date window, paged by
+    startRow, every row of each window written (the window's days are replaced downstream).
+
+    Each run starts lookback_days (default 5) before the stream's bookmark for the property and
+    search type, because Search Console's numbers arrive 2-3 days late and are restated, and
+    ends on end_date (default today). With data_state "all" (the default) the latest days are
+    the fresh, still incomplete numbers; each row says which (data_state final or fresh, from
+    the response's metadata.firstIncompleteDate). The bookmark is the last day pulled.
+    """
 
     replication_method = "INCREMENTAL"
     forced_replication_method = "INCREMENTAL"
     replication_key = "date"
     pagination = "body"
-    sub_types = ["discover", "googleNews", "image", "news", "video", "web"]
-    row_limit = 10000
+    sub_types = list(SEARCH_TYPES)
+    # The API's largest page (rows per request).
+    row_limit = 25000
+    # Days per request. Reports by query or page ask for one day at a time: Search Console
+    # returns at most 50,000 rows per day and search type, and only per single day queries is
+    # that cap per day rather than per request.
+    window_days = 30
     path = "sites/{}/searchAnalytics/query"
     data_key = "rows"
-    now_dt_tm = utils.now()
     dimension_list = []
     body_params = {}
 
@@ -102,7 +167,7 @@ class IncrementalTableStream(BaseStream, ABC):
     records_extracted = 0
 
     @staticmethod
-    def get_bookmark(state: Dict, stream: str, site: str, sub_type: str, default: str) -> str:
+    def get_bookmark(state: Dict, stream: str, site: str, sub_type: str, default: Optional[str]) -> Optional[str]:
         """Fetches the bookmark from the state file for a given stream, site,
         sub_type."""
 
@@ -111,44 +176,48 @@ class IncrementalTableStream(BaseStream, ABC):
         return state.get("bookmarks", {}).get(stream, {}).get(site, {}).get(sub_type, default)
 
     @property
-    def get_attribution_days(self) -> Union[str, int]:
-        """Sets this value to 4days since there is data delay of 2-3 days from GSC"""
-        return int(self.config.get("ATTRIBUTION_DAYS") or 4)
+    def lookback_days(self) -> int:
+        """Days before the bookmark pulled again (ATTRIBUTION_DAYS was its old name)."""
+        value = self.config.get("lookback_days")
+        if value is None:
+            value = self.config.get("ATTRIBUTION_DAYS")
+        return max(int(DEFAULT_LOOKBACK_DAYS if value in (None, "") else value), 0)
 
     @property
-    def get_date_window_size(self) -> Union[str, int]:
-        return int(self.config.get("DATE_WINDOW_SIZE") or 30)
+    def data_state(self) -> str:
+        value = str(self.config.get("data_state") or "all")
+        if value not in ("all", "final"):
+            raise ValueError(f"data_state must be 'all' or 'final', not {value!r}")
+        return value
+
+    def search_types(self) -> List[str]:
+        """The configured search types this report can be asked for (the API refuses query for
+        discover and googleNews, and device for discover)."""
+        wanted = self.config.get("search_types") or list(SEARCH_TYPES)
+        if isinstance(wanted, str):
+            wanted = [s.strip() for s in wanted.split(",") if s.strip()]
+        unknown = [s for s in wanted if s not in SEARCH_TYPES]
+        if unknown:
+            raise ValueError(f"search_types: unknown {', '.join(unknown)} (known: {', '.join(SEARCH_TYPES)})")
+        return [s for s in self.sub_types if s in wanted]
+
+    def end_day(self) -> date:
+        if self.config.get("end_date"):
+            return _day(self.config["end_date"])
+        return datetime.now(timezone.utc).date()
+
+    def start_day(self, state: Dict, site: str, sub_type: str) -> date:
+        """The first day to pull: the bookmark less the lookback, never before start_date."""
+        start = _day(self.config["start_date"])
+        bookmark = self.get_bookmark(state, self.tap_stream_id, site, sub_type, None)
+        if bookmark:
+            start = max(start, _day(bookmark) - timedelta(days=self.lookback_days))
+        return start
 
     def write_bookmark(self, state: Dict, site: str, sub_type: str, value: str) -> None:
         """Writes bookmark to state file for a given stream, site, sub_type."""
-        if "bookmarks" not in state:
-            state["bookmarks"] = {}
-        if self.tap_stream_id not in state["bookmarks"]:
-            state["bookmarks"][self.tap_stream_id] = {}
-        if site not in state["bookmarks"][self.tap_stream_id]:
-            state["bookmarks"][self.tap_stream_id][site] = {}
-        state["bookmarks"][self.tap_stream_id][site][sub_type] = value
-        LOGGER.info(f"Write state for Stream: {self.tap_stream_id}, Site: {site}, Type: {sub_type}, value: {value}")
+        state.setdefault("bookmarks", {}).setdefault(self.tap_stream_id, {}).setdefault(site, {})[sub_type] = value
         write_state(state)
-
-    def set_start_and_end_times(self, state: Dict, stream: str, sub_type: str, site: str) -> Tuple[datetime, datetime]:
-        """Method to set start and end times."""
-        # get the bookmark from state file
-        report_bookmark = self.get_bookmark(state, stream, site, sub_type, self.config.get("start_date"))
-        reports_dt_tm = utils.strptime_to_utc(report_bookmark)
-
-        delta_days = (self.now_dt_tm - reports_dt_tm).days
-
-        if delta_days < self.get_attribution_days:
-            start_dt_tm = self.now_dt_tm - timedelta(days=self.get_attribution_days)
-        else:
-            start_dt_tm = reports_dt_tm
-
-        end_dt_tm = start_dt_tm + timedelta(days=self.get_date_window_size)
-        if end_dt_tm > self.now_dt_tm:
-            end_dt_tm = self.now_dt_tm
-
-        return start_dt_tm, end_dt_tm
 
     def set_dimensions_in_payload(self, stream_metadata: Dict) -> List:
         """Set only the selected (field selection) dimensions in API
@@ -163,165 +232,145 @@ class IncrementalTableStream(BaseStream, ABC):
         return selected_dimensions
 
     def make_payload(self, sub_type: str, start_date: str, end_date: str, stream_metadata: Dict) -> Dict:
-        """Creates payload for POST API Call."""
+        """The query body (without paging) for one search type and window."""
+        body = copy.deepcopy(self.body_params)
         if self.tap_stream_id == "performance_report_custom":
-            self.body_params["dimensions"] = self.set_dimensions_in_payload(stream_metadata)
-            # Remove discover dimension from dimension_list if sub_type is discover
+            body["dimensions"] = self.set_dimensions_in_payload(stream_metadata)
             # Requests for Discover cannot be grouped by device
-            if sub_type == "discover" and "device" in self.body_params["dimensions"]:
-                LOGGER.info(f"Removing the device dimension/field since it is incompatible with"
-                            f" {sub_type} sub_type for custom report")
-                self.body_params["dimensions"].remove("device")
+            if sub_type == "discover" and "device" in body["dimensions"]:
+                body["dimensions"].remove("device")
         if sub_type in {"discover", "googleNews"}:
-            self.body_params["aggregationType"] = "auto"
-            # Remove query from dimension list if the sub_type is either discover or googleNews
-            # query seems to be an invalid argument while grouping data for discover and googleNews
-            if self.tap_stream_id == "performance_report_custom" and \
-                    "query" in self.body_params["dimensions"]:
-                LOGGER.info(f"Removing the query dimension/field since it is incompatible with"
-                            f" {sub_type} sub_type for custom report")
-                self.body_params["dimensions"].remove("query")
+            # Discover and Google News can't be aggregated by property, nor grouped by query.
+            body["aggregationType"] = "auto"
+            if "query" in body.get("dimensions", []):
+                body["dimensions"].remove("query")
+        return {
+            "type": sub_type,
+            "startDate": start_date,
+            "endDate": end_date,
+            "dataState": self.data_state,
+            **body,
+        }
 
-        return {"type": sub_type, "startDate": start_date, "endDate": end_date, **self.body_params}
+    def query(self, site_url: str, body: Dict) -> Dict:
+        """One searchAnalytics.query; a refused request logs a REQUEST FAILED line naming the
+        property, stream, dates and rows, then fails the tap."""
+        site_path = encode_and_format_url(site_url, self.path)
+        try:
+            return self.client.post(site_path, endpoint=self.tap_stream_id, data=json.dumps(body)) or {}
+        except GoogleError as exc:
+            log_request_failure(exc, self.tap_stream_id, site_url, body)
+            raise
+
+    def days_with_data(self, site_url: str, sub_type: str, start: date, end: date) -> Optional[set]:
+        """The days of [start, end] with any impressions for this search type (one query by date
+        per 30 days, shared by every report of the run), so a one-day-window report skips empty
+        days. None when the report asks for windows of several days anyway."""
+        if self.window_days > 1:
+            return None
+        key = (site_url, sub_type, self.data_state, start.isoformat(), end.isoformat())
+        if key in _DAYS_WITH_DATA:
+            return _DAYS_WITH_DATA[key]
+        found = set()
+        chunk_start = start
+        while chunk_start <= end:
+            chunk_end = min(chunk_start + timedelta(days=29), end)
+            body = {
+                "type": sub_type,
+                "startDate": chunk_start.isoformat(),
+                "endDate": chunk_end.isoformat(),
+                "dataState": self.data_state,
+                "dimensions": ["date"],
+                "rowLimit": self.row_limit,
+                "startRow": 0,
+            }
+            if sub_type in {"discover", "googleNews"}:
+                body["aggregationType"] = "auto"
+            for row in self.query(site_url, body).get("rows") or []:
+                if row.get("keys") and (row.get("impressions") or row.get("clicks")):
+                    found.add(row["keys"][0][:10])
+            chunk_start = chunk_end + timedelta(days=1)
+        _DAYS_WITH_DATA[key] = found
+        return found
+
+    def records_for(self, data: Dict, site_url: str, sub_type: str, dimensions: List[str]) -> List[Dict]:
+        """The response's rows as records: dimensions from keys, the property, search type and
+        whether each day's numbers are final (data_state)."""
+        incomplete = ((data.get("metadata") or {}).get("firstIncompleteDate") or "")[:10]
+        rows = transform_json(
+            {self.data_key: data.get(self.data_key) or []},
+            self.tap_stream_id,
+            self.data_key,
+            site_url,
+            sub_type,
+            dimensions_list=dimensions,
+        )[self.data_key]
+        for row in rows:
+            row.pop("metadata", None)
+            day = str(row.get("date") or "")[:10]
+            row["data_state"] = "fresh" if incomplete and day and day >= incomplete else "final"
+        return rows
+
+    def get_records_for_sub_type(
+        self, site_url: str, sub_type: str, state: Dict, schema: Dict, stream_metadata: Dict
+    ) -> None:
+        """Every window from the start day to the end day; the bookmark moves to each window's
+        last day once its rows are written."""
+        start, end = self.start_day(state, site_url, sub_type), self.end_day()
+        LOGGER.info(f"{self.tap_stream_id} {site_url} {sub_type}: {start} to {end}")
+        if start > end:
+            return
+        with_data = self.days_with_data(site_url, sub_type, start, end)
+        window_start = start
+        while window_start <= end:
+            window_end = min(window_start + timedelta(days=self.window_days - 1), end)
+            first, last = window_start.isoformat(), window_end.isoformat()
+            if with_data is None or first in with_data:
+                payload = self.make_payload(sub_type, first, last, stream_metadata)
+                offset = 0
+                while True:
+                    body = {**payload, "startRow": offset, "rowLimit": self.row_limit}
+                    time_extracted = utils.now()
+                    data = self.query(site_url, body)
+                    records = self.records_for(data, site_url, sub_type, payload.get("dimensions", []))
+                    self.validate_keys_in_data(records)
+                    self.process_records(schema, stream_metadata, records, time_extracted)
+                    if len(data.get(self.data_key) or []) < self.row_limit:
+                        break
+                    offset += self.row_limit
+            self.write_bookmark(state, site_url, sub_type, last)
+            window_start = window_end + timedelta(days=1)
 
     def validate_keys_in_data(self, extracted_data: List) -> None:
         """Validates the data by checking the primary keys in extracted
         data."""
         for record in extracted_data:
             for key in self.key_properties:
-                if not record.get(key):
+                if record.get(key) is None:
                     primary_keys_only = {id_field: record.get(id_field) for id_field in self.key_properties}
                     raise ValueError(f"Missing key {key} in record with primary keys {primary_keys_only}")
 
-    def modify_start_end_dt_tm(self, end_dt_tm: datetime) -> Tuple[datetime, datetime]:
-        """Sets start_date_time of a new window to end_date_time of old window
-        Sets end_date_time of new window to 30 days(date_window_size) ahead
-        since start_date_time."""
-        start_dt_tm = end_dt_tm
-        end_dt_tm = start_dt_tm + timedelta(days=self.get_date_window_size)
-        if end_dt_tm > self.now_dt_tm:
-            end_dt_tm = self.now_dt_tm
-        return start_dt_tm, end_dt_tm
-
-    def process_records(
-        self,
-        schema: Dict,
-        stream_metadata: Dict,
-        records: List,
-        time_extracted: datetime,
-        max_bookmark_value=None,
-        last_datetime=None,
-    ) -> str:
-        """Filters out the unselected fields by the user Picks the latest
-        bookmark value from extracted data Writes the records to stdout."""
-
+    def process_records(self, schema: Dict, stream_metadata: Dict, records: List, time_extracted: datetime) -> None:
+        """Writes every record (the window's days are replaced downstream, so restated days
+        arrive whole)."""
         with metrics.record_counter(self.tap_stream_id) as counter:
             for record in records:
-                # Transform record for Singer.io
                 with Transformer() as transformer:
                     transformed_record = transformer.transform(record, schema, stream_metadata)
-
-                    # Reset max_bookmark_value to new value if higher
-                    if self.replication_key in transformed_record:
-                        bookmark_date = transformed_record.get(self.replication_key)
-                        bookmark_dt_tm = utils.strptime_to_utc(bookmark_date)
-                        last_dt_tm = utils.strptime_to_utc(last_datetime)
-
-                        if not max_bookmark_value:
-                            max_bookmark_value = last_datetime
-
-                        max_bookmark_dt_tm = utils.strptime_to_utc(max_bookmark_value)
-
-                        if bookmark_dt_tm > max_bookmark_dt_tm:
-                            max_bookmark_value = utils.strftime(bookmark_dt_tm)
-
-                        # Keep only records whose bookmark is after the last_datetime
-                        if bookmark_dt_tm >= last_dt_tm:
-                            write_record(self.tap_stream_id, transformed_record, time_extracted=time_extracted)
-                            counter.increment()
-                    else:
-                        write_record(self.tap_stream_id, transformed_record, time_extracted=time_extracted)
-                        counter.increment()
-
-            LOGGER.info(f"Stream: {self.tap_stream_id}, Processed {counter.value} records")
+                write_record(self.tap_stream_id, transformed_record, time_extracted=time_extracted)
+                counter.increment()
             self.records_extracted += counter.value
-            return max_bookmark_value
-
-    def get_records_for_sub_type(
-        self, site_url: str, sub_type: str, state: Dict, schema: Dict, stream_metadata: Dict
-    ) -> None:
-        """Sync the data for a given sub_type, stream, site Gets the bookmark
-        value or start date value, extracts data for date window size of 30
-        days."""
-        start_dt_tm, end_dt_tm = self.set_start_and_end_times(state, self.tap_stream_id, sub_type, site_url)
-        LOGGER.info(f"bookmark value or start date for {self.tap_stream_id} {site_url} {sub_type}: {start_dt_tm}")
-        site_path = encode_and_format_url(site_url, self.path)
-        while start_dt_tm < end_dt_tm:
-            offset, row_limit, batch_count = 0, self.row_limit, self.row_limit
-            last_datetime = self.get_bookmark(
-                state, self.tap_stream_id, site_url, sub_type, self.config.get("start_date")
-            )
-            bookmark_value = last_datetime
-            start_str, end_str = utils.strftime(start_dt_tm)[:10], utils.strftime(end_dt_tm)[:10]
-
-            LOGGER.info(
-                f"Running sync for {site_url}, {self.tap_stream_id}, {sub_type} between date window "
-                f"{start_str} {end_str}"
-            )
-            payload = self.make_payload(sub_type, start_str, end_str, stream_metadata)
-            while row_limit == batch_count:
-                body = {"startRow": offset, "rowLimit": row_limit, **payload}
-                time_extracted = utils.now()
-                LOGGER.info(f"body = {body}")
-                data = self.client.post(site_path, endpoint=self.tap_stream_id, data=json.dumps(body))
-                if not data:
-                    self.write_bookmark(state, site_url, sub_type, bookmark_value)
-                    LOGGER.info(f"There are no raw data records for date window {start_dt_tm} to {end_dt_tm}, "
-                                f" from offset value {offset}")
-                    start_dt_tm, end_dt_tm = self.modify_start_end_dt_tm(end_dt_tm)
-                transformed_data = []
-                if self.data_key in data:
-                    transformed_data = transform_json(
-                        data,
-                        self.tap_stream_id,
-                        self.data_key,
-                        site_url,
-                        sub_type,
-                        dimensions_list=payload.get("dimensions", []),
-                    )[self.data_key]
-
-                if not transformed_data:
-                    self.write_bookmark(state, site_url, sub_type, bookmark_value)
-                    start_dt_tm, end_dt_tm = self.modify_start_end_dt_tm(end_dt_tm)
-
-                self.validate_keys_in_data(transformed_data)
-                LOGGER.info(f"Total synced records for {sub_type} {self.tap_stream_id}: {len(transformed_data)}")
-                batch_count = len(transformed_data)
-                bookmark_value = self.process_records(
-                    schema,
-                    stream_metadata,
-                    transformed_data,
-                    time_extracted,
-                    bookmark_value,
-                    last_datetime=last_datetime,
-                )
-                self.write_bookmark(state, site_url, sub_type, bookmark_value)
-                offset = offset + row_limit
-
-            start_dt_tm, end_dt_tm = self.modify_start_end_dt_tm(end_dt_tm)
 
     def get_records_for_site(self, site_url: str, state: Dict, schema: Dict, stream_metadata: Dict) -> None:
         """Starts Syncing data for each sub_type for a given site Logs the
         total number of extracted records."""
-        for sub_type in self.sub_types:
-            LOGGER.info(f"Starting Sync for Stream {self.tap_stream_id}, Site {site_url}, Type {sub_type}")
+        for sub_type in self.search_types():
             self.records_extracted = 0
             self.get_records_for_sub_type(site_url, sub_type, state, schema, stream_metadata)
             LOGGER.info(
                 f"Total records extracted for Stream: {self.tap_stream_id}, Site: {site_url}, Type: {sub_type}:"
                 f" {self.records_extracted}"
             )
-            LOGGER.info(f"Finished Sync for Stream {self.tap_stream_id}, Site {site_url}, Type {sub_type}")
 
     def get_records(self, state: Dict, schema: Dict, stream_metadata: Dict) -> None:
         """starts extracting data for each site_url configured by the user."""

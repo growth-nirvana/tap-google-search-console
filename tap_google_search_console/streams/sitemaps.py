@@ -2,36 +2,36 @@ from typing import Dict, Iterator
 
 from singer.logger import get_logger
 
+from tap_google_search_console.exceptions import GoogleError, GoogleForbiddenError, GoogleNotFoundError
 from tap_google_search_console.helpers import encode_and_format_url, transform_json
 
-from .abstract import FullTableStream
+from .abstract import FullTableStream, log_request_failure
 
 LOGGER = get_logger()
 
 
 class Sitemaps(FullTableStream):
-    """Class Representing the `Sitemaps` Stream."""
+    """Every sitemap submitted for each property (domain properties too)."""
 
     tap_stream_id = "sitemaps"
-    key_properties = ["site_url", "path", "last_submitted"]
+    key_properties = ["site_url", "path"]
 
     data_key = "sitemap"
     path = "sites/{}/sitemaps"
 
     def get_records(self) -> Iterator[Dict]:
-        """Performs API calls to extract data for each site."""
-        LOGGER.info("get records called from %s", self.__class__)
-        transformed_data = []
         for site in self.get_site_url():
-            if site[:9] == "sc-domain":
-                LOGGER.info(f"Skipping Site: {site}")
-                LOGGER.info("Sitemaps API does not support domain property urls at this time.")
-                continue
             path = encode_and_format_url(site, self.path)
-            data = self.client.get(path)
-            if not data:
-                return transformed_data
-            transformed_data.extend(
-                iter(transform_json(data, self.tap_stream_id, site=site, path=self.data_key).get(self.data_key, []))
-            )
-        yield from transformed_data
+            try:
+                data = self.client.get(path, endpoint=self.tap_stream_id)
+            except (GoogleForbiddenError, GoogleNotFoundError) as exc:
+                # A property whose owner hasn't granted sitemap access (restricted users) has no
+                # sitemaps to list; its reports still sync.
+                LOGGER.warning("Skipping sitemaps of %s: %s", site, exc)
+                continue
+            except GoogleError as exc:
+                log_request_failure(exc, self.tap_stream_id, site, {})
+                raise
+            if not data or self.data_key not in data:
+                continue
+            yield from transform_json(data, self.tap_stream_id, site=site, path=self.data_key).get(self.data_key, [])

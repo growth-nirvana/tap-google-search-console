@@ -1,5 +1,29 @@
 # tap-google-search-console
 
+## Growth Nirvana `aria` branch
+
+This branch (tags `vX.Y.Z-aria.N`) is what the Aria runner's `google_search_console` connector
+installs. `master` stays singer-io's.
+
+- **Reports:** `performance_report_date`, `_query`, `_page`, `_country`, `_device`,
+  `_country_device` (new), `_query_page` (new) and `_custom`, plus `sites` and `sitemaps`.
+  Every report row has `site_url`, `search_type` (web, image, video, news, discover, googleNews;
+  query reports skip discover and googleNews, device reports skip discover) and `data_state`
+  (`final`, or `fresh` for a day still incomplete, from the response's
+  `metadata.firstIncompleteDate`).
+- **Lookback:** each run starts `lookback_days` (default 5) before the bookmark of each
+  report × property × search type and writes **every** row of those days (the original tap kept
+  only rows on or after the bookmark, so restated days never arrived). Bookmarks are the last day
+  pulled (`YYYY-MM-DD`; old timestamp bookmarks still read). `end_date` defaults to today.
+- **Requests:** 25,000 rows per page (`startRow` paging); reports by query or page ask one day at
+  a time (Search Console caps rows per day and search type) and skip days a by-date query shows
+  have no impressions. `data_state` config: `all` (default, includes fresh data) or `final`.
+- **Config:** `site_urls` is a list or a comma-separated string (`sc-domain:` and URL-prefix
+  properties); `search_types` limits the search types; `user_agent` is optional. Discovery makes
+  no API call. A request the tap gives up on logs `REQUEST FAILED {json}` with the property,
+  stream, dates, rows and HTTP status.
+- Host: `searchconsole.googleapis.com/webmasters/v3`. Installed with `pip install .` (setup.py).
+
 This is a [Singer](https://singer.io) tap that produces JSON-formatted data
 following the [Singer
 spec](https://github.com/singer-io/getting-started/blob/master/SPEC.md).

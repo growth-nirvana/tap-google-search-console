@@ -7,7 +7,7 @@ from tap_google_search_console.sync import sync
 
 LOGGER = get_logger()
 
-REQUIRED_CONFIG_KEYS = ["client_id", "client_secret", "refresh_token", "start_date", "user_agent"]
+REQUIRED_CONFIG_KEYS = ["client_id", "client_secret", "refresh_token", "site_urls", "start_date"]
 
 
 @utils.handle_top_exception(LOGGER)
@@ -21,7 +21,7 @@ def main():
         parsed_args.config["client_secret"],
         parsed_args.config["refresh_token"],
         parsed_args.config["site_urls"],
-        parsed_args.config["user_agent"],
+        parsed_args.config.get("user_agent"),
         parsed_args.config.get("request_timeout"),
     ) as client:
         if parsed_args.discover:

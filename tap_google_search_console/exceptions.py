@@ -145,10 +145,19 @@ def raise_for_error(response):
     except Exception:
         response_json = {}
 
+    if not isinstance(response_json, dict):
+        response_json = {}
     error_code = response.status_code
-    error_message = response_json.get("error_description") or response_json.get(
-        "error", ERROR_CODE_EXCEPTION_MAPPING.get(error_code, {})
-    ).get("message", "An Unknown Error occurred,please try after some time.")
+    error = response_json.get("error")
+    if isinstance(error, dict):
+        error_message = error.get("message")
+    elif isinstance(error, str):  # OAuth: {"error": "invalid_grant", "error_description": ...}
+        error_message = response_json.get("error_description") or error
+    else:
+        error_message = response_json.get("error_description")
+    error_message = error_message or ERROR_CODE_EXCEPTION_MAPPING.get(error_code, {}).get(
+        "message", "An Unknown Error occurred,please try after some time."
+    )
 
     message = f"HTTP-error-code: {error_code}, Error: {error_message}"
 
@@ -156,7 +165,7 @@ def raise_for_error(response):
     response_error = json.dumps(response_json.get("error", error_message))
     if error_code == 403 and "quotaExceeded" in response_error:
         ex = GoogleQuotaExceededError
-    elif error_code == 400 and "invalid_grant" in response_error:
+    elif error_code in (400, 401) and "invalid_grant" in response_error:
         ex = GoogleInvalidGrant
         message = f"HTTP-error-code: {error_code}, Error: invalid_grant"
     else:
