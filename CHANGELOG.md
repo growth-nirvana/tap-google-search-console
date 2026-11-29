@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0-aria.1 (Growth Nirvana aria branch)
+  * Lookback re-pulls write every row of the re-pulled days; bookmarks are the last day pulled
+  * New reports performance_report_country_device and performance_report_query_page
+  * data_state config and column (final / fresh), rowLimit 25,000, one-day windows for query and page reports
+  * site_urls as a list, search_types, end_date; REQUEST FAILED lines name the property; static discovery
+
 ## 1.1.2
   * Bump requests dependency versions for twistlock compliance [#51](https://github.com/singer-io/tap-google-search-console/pull/51)
 

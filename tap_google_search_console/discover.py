@@ -23,9 +23,9 @@ def get_schemas() -> Tuple[Dict, Dict]:
     return streams, stream_metadata
 
 
-def discover(client: GoogleClient):
-    """Performs permission check and starts discover."""
-    client.check_sites_access()
+def discover(client: GoogleClient = None):
+    """The catalog. No API call: a property the sign-in can't read fails its own requests, each
+    with a REQUEST FAILED line naming it."""
     schemas, schema_metadata = get_schemas()
     streams = []
 

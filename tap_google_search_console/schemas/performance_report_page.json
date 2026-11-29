@@ -19,7 +19,7 @@
         "null",
         "string"
       ],
-      "format": "date-time"
+      "format": "date"
     },
     "page": {
       "type": [
@@ -43,15 +43,19 @@
       "type": [
         "null",
         "number"
-      ],
-      "multipleOf": 1e-25
+      ]
     },
     "position": {
       "type": [
         "null",
         "number"
-      ],
-      "multipleOf": 1e-25
+      ]
+    },
+    "data_state": {
+      "type": [
+        "null",
+        "string"
+      ]
     }
   }
 }

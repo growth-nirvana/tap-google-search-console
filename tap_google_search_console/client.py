@@ -1,6 +1,6 @@
 import json
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, List, Union
 from urllib.parse import quote
 
 import backoff
@@ -16,12 +16,23 @@ from .exceptions import (
     raise_for_error,
 )
 
-BASE_URL = "https://www.googleapis.com/webmasters/v3"
+# The Search Console API's own host (www.googleapis.com/webmasters/v3 is its older alias).
+BASE_URL = "https://searchconsole.googleapis.com/webmasters/v3"
 GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
 LOGGER = singer.get_logger()
 
 # set default timeout of 300 seconds
 REQUEST_TIMEOUT = 300
+
+
+def site_list(site_urls: Union[str, List[str], None]) -> List[str]:
+    """The configured properties: a list, or one comma-separated string (the tap's original form).
+    Domain properties are sc-domain:example.com, URL-prefix properties https://www.example.com/."""
+    if isinstance(site_urls, (list, tuple)):
+        values = [str(s).strip() for s in site_urls]
+    else:
+        values = [s.strip() for s in str(site_urls or "").split(",")]
+    return list(dict.fromkeys(v for v in values if v))
 
 
 class GoogleClient:  # pylint: disable=too-many-instance-attributes
@@ -30,13 +41,13 @@ class GoogleClient:  # pylint: disable=too-many-instance-attributes
         client_id: str,
         client_secret: str,
         refresh_token: str,
-        site_urls: str,
+        site_urls: Union[str, List[str]],
         user_agent=None,
         timeout=REQUEST_TIMEOUT,
     ):
 
         self.__client_id, self.__client_secret, self.__refresh_token = (client_id, client_secret, refresh_token)
-        self.__site_urls, self.__user_agent = site_urls, user_agent
+        self.__site_urls, self.__user_agent = site_list(site_urls), user_agent
         self.__access_token, self.__expires, self.base_url = None, None, None
         self.__session = requests.Session()
 
@@ -45,10 +56,16 @@ class GoogleClient:  # pylint: disable=too-many-instance-attributes
         except ValueError:
             self.request_timeout = REQUEST_TIMEOUT
 
+    @property
+    def site_urls(self) -> List[str]:
+        return list(self.__site_urls)
+
     def check_sites_access(self) -> None:
-        """Perform access check for each site url provided."""
-        body = json.dumps({"startDate": "2021-04-01", "endDate": "2021-05-01"})
-        for site_url in self.__site_urls.replace(" ", "").split(","):
+        """Each configured property answers a one-day query (a property the sign-in can't read
+        fails discovery with its HTTP status)."""
+        day = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%d")
+        body = json.dumps({"startDate": day, "endDate": day, "rowLimit": 1})
+        for site_url in self.__site_urls:
             self.post(f"sites/{quote(site_url, safe='')}/searchAnalytics/query", data=body)
 
     @backoff.on_exception(backoff.expo, (Server5xxError, ConnectionError, Timeout), max_tries=5, factor=2)
@@ -82,7 +99,8 @@ class GoogleClient:  # pylint: disable=too-many-instance-attributes
 
         data = response.json()
         self.__access_token = data["access_token"]
-        self.__expires = utils.now() + timedelta(seconds=data["expires_in"])
+        # Refreshed a minute early, so a long query never goes out on an expiring token.
+        self.__expires = utils.now() + timedelta(seconds=max(int(data["expires_in"]) - 60, 0))
 
         LOGGER.info("Authorized, token expires = %s", self.__expires)
 
