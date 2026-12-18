@@ -1,4 +1,6 @@
 from .performance_reports import (
+    FIVETRAN_DAILY,
+    FIVETRAN_HOURLY,
     PerformanceReportCountry,
     PerformanceReportCountryDevice,
     PerformanceReportCustom,
@@ -22,4 +24,5 @@ STREAMS = {
     PerformanceReportPage.tap_stream_id: PerformanceReportPage,
     PerformanceReportQuery.tap_stream_id: PerformanceReportQuery,
     PerformanceReportQueryPage.tap_stream_id: PerformanceReportQueryPage,
+    **{cls.tap_stream_id: cls for cls in FIVETRAN_DAILY + FIVETRAN_HOURLY},
 }

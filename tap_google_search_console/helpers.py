@@ -120,7 +120,9 @@ def transform_json(data_object: Dict, stream_name: str, path: str = "", site: st
     converted_json = convert_json(data_object)
     if stream_name == "sitemaps":
         return add_site_url_search_type(converted_json, path, site)
-    elif stream_name.startswith("performance_report"):
+    elif dimensions_list or stream_name.startswith("performance_report"):
+        # A Search Analytics report (performance_report_* and Fivetran's names, which always
+        # ask for dimensions).
         return transform_reports(converted_json, stream_name, path, site, sub_type, dimensions_list)
     return converted_json
 

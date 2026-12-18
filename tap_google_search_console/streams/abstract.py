@@ -27,6 +27,8 @@ LOGGER = get_logger()
 SEARCH_TYPES = ("web", "image", "video", "news", "discover", "googleNews")
 # Search Console's numbers arrive 2-3 days late and are restated: re-pull this many days.
 DEFAULT_LOOKBACK_DAYS = 5
+# Search Console keeps hourly numbers (dataState hourly_all) for about the last 10 days.
+HOURLY_DAYS = 10
 # (site, search type, data state, start, end) -> the days with impressions; shared by the
 # reports of one run.
 _DAYS_WITH_DATA: Dict[tuple, set] = {}
@@ -45,6 +47,16 @@ def _day(value) -> date:
     if isinstance(value, date):
         return value
     return date.fromisoformat(str(value).strip()[:10])
+
+
+def _instant(value) -> Optional[datetime]:
+    """An ISO timestamp with its offset (Search Console's hour keys), or None."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 def log_request_failure(exc: Exception, stream: str, site_url: str, body: Dict) -> None:
@@ -161,6 +173,8 @@ class IncrementalTableStream(BaseStream, ABC):
     data_key = "rows"
     dimension_list = []
     body_params = {}
+    # By hour (dimension `hour`, dataState hourly_all): rows also get `date`, the hour's day.
+    hourly = False
 
     # declaring this variable to keep track of number of
     # records processed per stream, per site, per sub_type
@@ -212,6 +226,8 @@ class IncrementalTableStream(BaseStream, ABC):
         bookmark = self.get_bookmark(state, self.tap_stream_id, site, sub_type, None)
         if bookmark:
             start = max(start, _day(bookmark) - timedelta(days=self.lookback_days))
+        if self.hourly:
+            start = max(start, self.end_day() - timedelta(days=HOURLY_DAYS - 1))
         return start
 
     def write_bookmark(self, state: Dict, site: str, sub_type: str, value: str) -> None:
@@ -248,7 +264,7 @@ class IncrementalTableStream(BaseStream, ABC):
             "type": sub_type,
             "startDate": start_date,
             "endDate": end_date,
-            "dataState": self.data_state,
+            "dataState": "hourly_all" if self.hourly else self.data_state,
             **body,
         }
 
@@ -296,7 +312,8 @@ class IncrementalTableStream(BaseStream, ABC):
     def records_for(self, data: Dict, site_url: str, sub_type: str, dimensions: List[str]) -> List[Dict]:
         """The response's rows as records: dimensions from keys, the property, search type and
         whether each day's numbers are final (data_state)."""
-        incomplete = ((data.get("metadata") or {}).get("firstIncompleteDate") or "")[:10]
+        meta = data.get("metadata") or {}
+        incomplete = (meta.get("firstIncompleteDate") or "")[:10]
         rows = transform_json(
             {self.data_key: data.get(self.data_key) or []},
             self.tap_stream_id,
@@ -305,10 +322,18 @@ class IncrementalTableStream(BaseStream, ABC):
             sub_type,
             dimensions_list=dimensions,
         )[self.data_key]
+        first_fresh_hour = _instant(meta.get("firstIncompleteHour"))
         for row in rows:
             row.pop("metadata", None)
-            day = str(row.get("date") or "")[:10]
-            row["data_state"] = "fresh" if incomplete and day and day >= incomplete else "final"
+            if self.hourly:
+                hour = str(row.get("hour") or "")
+                row["date"] = hour[:10] or None
+                at = _instant(hour)
+                fresh = bool(first_fresh_hour and at and at >= first_fresh_hour)
+            else:
+                day = str(row.get("date") or "")[:10]
+                fresh = bool(incomplete and day and day >= incomplete)
+            row["data_state"] = "fresh" if fresh else "final"
         return rows
 
     def get_records_for_sub_type(
