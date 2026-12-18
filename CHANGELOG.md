@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0-aria.1 (Growth Nirvana aria branch)
+  * Fivetran's report tables by Fivetran's names: keyword_page_report, keyword_site_report_by_page,
+    keyword_site_report_by_site, page_report, site_report_by_page, site_report_by_site (by date,
+    country and device, plus query and/or page; byPage or byProperty as the name says)
+  * Their hourly_* twins: dimension hour with dataState hourly_all, the last 10 days, each row
+    with its day in date; data_state fresh from the response's firstIncompleteHour
+
 ## 1.2.0-aria.1 (Growth Nirvana aria branch)
   * Lookback re-pulls write every row of the re-pulled days; bookmarks are the last day pulled
   * New reports performance_report_country_device and performance_report_query_page
